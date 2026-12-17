@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'
 $RootDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $RootDir
 
@@ -15,7 +15,7 @@ if (-not $nodeCmd) {
 }
 
 $bridgeDeps = @('express', 'multer', 'pdf-to-printer', 'dotenv')
-$missingDeps = $bridgeDeps | Where-Object { -not (Test-Path (Join-Path $RootDir "node_modules\$_")) }
+$missingDeps = @($bridgeDeps | Where-Object { -not (Test-Path (Join-Path $RootDir "node_modules\$_")) })
 if ($missingDeps.Count -gt 0) {
   Write-Host "Installing lightweight bridge packages (one time only)..." -ForegroundColor Yellow
   & npm.cmd install --omit=dev --no-audit --no-fund
@@ -102,14 +102,15 @@ $envLines = @(
   "PRINTER_NAME=$selectedPrinter",
   "SHOP_PRINT_SECRET=$existingSecret"
 ) -join "`r`n"
-[System.IO.File]::WriteAllText($envBridgePath, $envLines + "`r`n", [System.Text.UTF8Encoding]::new($false))
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($envBridgePath, $envLines + "`r`n", $utf8NoBom)
 Write-Host "Saved .env.bridge for printer: $selectedPrinter" -ForegroundColor Green
 
 Write-Host "Registering Windows Auto-Start task (runs silently on startup/login)..." -ForegroundColor Yellow
 $vbsPath = Join-Path $RootDir "start-shop-bridge.vbs"
-& schtasks.exe /Create /F /SC ONLOGON /RL HIGHEST /TN "PuraviGraphicsPrintBridge" /TR "wscript.exe `"$vbsPath`"" *> $null
+& schtasks.exe /Create /F /SC ONLOGON /RL HIGHEST /TN "PuraviGraphicsPrintBridge" /TR "wscript.exe `"$vbsPath`"" 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
-  & schtasks.exe /Create /F /SC ONLOGON /TN "PuraviGraphicsPrintBridge" /TR "wscript.exe `"$vbsPath`"" *> $null
+  & schtasks.exe /Create /F /SC ONLOGON /TN "PuraviGraphicsPrintBridge" /TR "wscript.exe `"$vbsPath`"" 2>$null | Out-Null
 }
 
 Write-Host "Starting Shop Print Bridge in background..." -ForegroundColor Yellow
@@ -134,13 +135,13 @@ if ($tailscaleCmd) {
   Write-Host "Checking Tailscale status..." -ForegroundColor Yellow
   $tsStatusRaw = ""
   try {
-    $tsStatusRaw = & tailscale status --json 2>$null
+    $tsStatusRaw = (& tailscale status --json 2>$null) -join "`n"
   } catch {
     $tsStatusRaw = ""
   }
 
   $tsStatus = $null
-  if ($tsStatusRaw) {
+  if (-not [string]::IsNullOrWhiteSpace($tsStatusRaw)) {
     try { $tsStatus = $tsStatusRaw | ConvertFrom-Json } catch { $tsStatus = $null }
   }
 
@@ -158,9 +159,10 @@ if ($tailscaleCmd) {
     $funnelProc = Start-Process -FilePath "tailscale" -ArgumentList "funnel --bg 3001" -NoNewWindow -PassThru
     $finished = $funnelProc.WaitForExit(12000)
     if (-not $finished) {
+      try { Stop-Process -Id $funnelProc.Id -Force -ErrorAction SilentlyContinue } catch {}
       Write-Host ""
       Write-Host "[NOTE] Tailscale Funnel is waiting for one-time approval in your Tailscale browser dashboard." -ForegroundColor Yellow
-      Write-Host "After clicking Enable Funnel in your browser, your permanent URL will work immediately." -ForegroundColor Yellow
+      Write-Host "After clicking Enable Funnel in your browser, run setup-shop-printer-once.bat once more." -ForegroundColor Yellow
     }
 
     if (-not [string]::IsNullOrWhiteSpace($bridgeUrl)) {
@@ -168,7 +170,7 @@ if ($tailscaleCmd) {
         $publicHealth = Invoke-RestMethod -Uri "$bridgeUrl/health" -Headers @{ "x-print-secret" = $existingSecret } -TimeoutSec 5
         Write-Host ("Public Tunnel Check: OK ({0})" -f $publicHealth.printerName) -ForegroundColor Green
       } catch {
-        Write-Host "[WARNING] Funnel URL is $bridgeUrl — finish enabling Funnel once if it is not reachable yet." -ForegroundColor Yellow
+        Write-Host "[WARNING] Funnel URL is $bridgeUrl - finish enabling Funnel once if it is not reachable yet." -ForegroundColor Yellow
       }
     }
   }
