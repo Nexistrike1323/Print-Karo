@@ -261,12 +261,16 @@ export default function App() {
 
     let createdPdfUrl: string | null = null;
     try {
-      const pdfBlob =
-        mode === 'micro_print' && microPrintPackage
-          ? microPrintPackage.pdfBlob
-          : await buildStandardPrintPdfBlob(selectedSourcePages);
-
-      createdPdfUrl = URL.createObjectURL(pdfBlob);
+      const shouldBuildClientPdf = !wifiPrinter.directPrintSupported;
+      if (shouldBuildClientPdf) {
+        const pdfBlob =
+          mode === 'micro_print' && microPrintPackage
+            ? microPrintPackage.pdfBlob
+            : await buildStandardPrintPdfBlob(selectedSourcePages);
+        createdPdfUrl = URL.createObjectURL(pdfBlob);
+      } else if (mode === 'micro_print' && microPrintPackage) {
+        createdPdfUrl = URL.createObjectURL(microPrintPackage.pdfBlob);
+      }
 
       const result = await submitPrintJob({
         idempotencyKey,

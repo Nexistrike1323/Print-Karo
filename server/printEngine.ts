@@ -232,7 +232,7 @@ async function discoverLocalWindowsPrinter(): Promise<{
 async function probeActivePrinter(forceFresh = false): Promise<PrinterProbeSnapshot> {
   const store = getStore();
   const now = Date.now();
-  if (!forceFresh && store.lastProbe && now - store.lastProbe.checkedAt < 2500) {
+  if (!forceFresh && store.lastProbe && now - store.lastProbe.checkedAt < 8000) {
     return store.lastProbe;
   }
 
@@ -242,7 +242,7 @@ async function probeActivePrinter(forceFresh = false): Promise<PrinterProbeSnaps
     try {
       const resp = await fetch(`${bridge.url}/health`, {
         headers: { 'x-print-secret': bridge.secret },
-        signal: AbortSignal.timeout(4500),
+        signal: AbortSignal.timeout(2500),
       });
 
       if (!resp.ok) {
@@ -1021,7 +1021,7 @@ export function createPrintApiRouter(): express.Router {
         });
 
         const totalSheets = Math.max(1, pricing.totalPhysicalSheets);
-        const perSheetMs = Math.min(700, Math.max(250, Math.floor(4500 / totalSheets)));
+        const perSheetMs = Math.min(350, Math.max(120, Math.floor(2000 / totalSheets)));
 
         const jobId = `PG-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
         const fileSummary =

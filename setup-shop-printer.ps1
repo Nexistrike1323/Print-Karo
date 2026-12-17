@@ -14,13 +14,17 @@ if (-not $nodeCmd) {
   exit 1
 }
 
-if (-not (Test-Path (Join-Path $RootDir "node_modules"))) {
-  Write-Host "Installing required packages (first time only)..." -ForegroundColor Yellow
-  & npm.cmd install --no-audit --no-fund
+$bridgeDeps = @('express', 'multer', 'pdf-to-printer', 'dotenv')
+$missingDeps = $bridgeDeps | Where-Object { -not (Test-Path (Join-Path $RootDir "node_modules\$_")) }
+if ($missingDeps.Count -gt 0) {
+  Write-Host "Installing lightweight bridge packages (one time only)..." -ForegroundColor Yellow
+  & npm.cmd install --omit=dev --no-audit --no-fund
   if ($LASTEXITCODE -ne 0) {
     Write-Host "[ERROR] npm install failed." -ForegroundColor Red
     exit 1
   }
+} else {
+  Write-Host "Bridge packages already installed. Skipping npm install." -ForegroundColor Green
 }
 
 Write-Host "Scanning for physical Windows printers..." -ForegroundColor Yellow
@@ -117,7 +121,7 @@ Start-Process -FilePath "wscript.exe" -ArgumentList "`"$vbsPath`""
 Start-Sleep -Seconds 2
 
 try {
-  $healthResp = Invoke-RestMethod -Uri "http://127.0.0.1:3001/health" -Headers @{ "x-print-secret" = $existingSecret } -TimeoutSec 5
+  $healthResp = Invoke-RestMethod -Uri "http://127.0.0.1:3001/health" -Headers @{ "x-print-secret" = $existingSecret } -TimeoutSec 4
   Write-Host ("Local Bridge Check: OK ({0} - {1})" -f $healthResp.printerName, $healthResp.status) -ForegroundColor Green
 } catch {
   Write-Host "[WARNING] Local bridge did not respond on port 3001 yet. Check bridge.log for details." -ForegroundColor Yellow
@@ -127,32 +131,45 @@ $bridgeUrl = ""
 $tailscaleCmd = Get-Command tailscale -ErrorAction SilentlyContinue
 if ($tailscaleCmd) {
   Write-Host ""
-  Write-Host "Configuring permanent Tailscale Funnel URL on port 3001..." -ForegroundColor Yellow
-  & tailscale funnel --bg 3001 *> $null
+  Write-Host "Checking Tailscale status..." -ForegroundColor Yellow
+  $tsStatusRaw = ""
   try {
-    $tsStatus = (& tailscale status --json) | ConvertFrom-Json
-    if ($tsStatus.Self -and $tsStatus.Self.DNSName) {
-      $dns = ($tsStatus.Self.DNSName).TrimEnd('.')
-      if ($dns) {
-        $bridgeUrl = "https://$dns"
-      }
-    }
+    $tsStatusRaw = & tailscale status --json 2>$null
   } catch {
-    $bridgeUrl = ""
+    $tsStatusRaw = ""
   }
 
-  if ([string]::IsNullOrWhiteSpace($bridgeUrl)) {
-    Write-Host "[ACTION NEEDED] Tailscale is installed, but you must sign in and enable Funnel once:" -ForegroundColor Yellow
-    Write-Host "  1. Open Tailscale from the system tray and sign in."
-    Write-Host "  2. In your Tailscale Admin Console -> Access Controls, enable Funnel."
-    Write-Host "  3. Run setup-shop-printer-once.bat again to get your permanent https://...ts.net URL."
+  $tsStatus = $null
+  if ($tsStatusRaw) {
+    try { $tsStatus = $tsStatusRaw | ConvertFrom-Json } catch { $tsStatus = $null }
+  }
+
+  if (-not $tsStatus -or $tsStatus.BackendState -ne "Running") {
+    Write-Host "[ACTION NEEDED] Tailscale is not signed in yet." -ForegroundColor Yellow
+    Write-Host "  1. Open Tailscale from the Windows system tray and sign in once."
+    Write-Host "  2. Then run setup-shop-printer-once.bat again."
   } else {
-    try {
-      $publicHealth = Invoke-RestMethod -Uri "$bridgeUrl/health" -Headers @{ "x-print-secret" = $existingSecret } -TimeoutSec 8
-      Write-Host ("Public Tunnel Check: OK ({0})" -f $publicHealth.printerName) -ForegroundColor Green
-    } catch {
-      Write-Host "[WARNING] Tailscale URL created ($bridgeUrl), but Funnel is not reachable yet." -ForegroundColor Yellow
-      Write-Host "Run: tailscale funnel --bg 3001  and approve Funnel in your Tailscale account if prompted." -ForegroundColor Yellow
+    if ($tsStatus.Self -and $tsStatus.Self.DNSName) {
+      $dns = ($tsStatus.Self.DNSName).TrimEnd('.')
+      if ($dns) { $bridgeUrl = "https://$dns" }
+    }
+
+    Write-Host "Activating Tailscale Funnel on port 3001 (if prompted below, open the link once to enable Funnel)..." -ForegroundColor Yellow
+    $funnelProc = Start-Process -FilePath "tailscale" -ArgumentList "funnel --bg 3001" -NoNewWindow -PassThru
+    $finished = $funnelProc.WaitForExit(12000)
+    if (-not $finished) {
+      Write-Host ""
+      Write-Host "[NOTE] Tailscale Funnel is waiting for one-time approval in your Tailscale browser dashboard." -ForegroundColor Yellow
+      Write-Host "After clicking Enable Funnel in your browser, your permanent URL will work immediately." -ForegroundColor Yellow
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($bridgeUrl)) {
+      try {
+        $publicHealth = Invoke-RestMethod -Uri "$bridgeUrl/health" -Headers @{ "x-print-secret" = $existingSecret } -TimeoutSec 5
+        Write-Host ("Public Tunnel Check: OK ({0})" -f $publicHealth.printerName) -ForegroundColor Green
+      } catch {
+        Write-Host "[WARNING] Funnel URL is $bridgeUrl — finish enabling Funnel once if it is not reachable yet." -ForegroundColor Yellow
+      }
     }
   }
 } else {
