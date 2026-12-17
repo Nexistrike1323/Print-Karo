@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import express from 'express';
 import multer from 'multer';
 import { PDFDocument } from 'pdf-lib';
@@ -11,14 +13,30 @@ import {
   parsePageRanges,
   type PrintMode,
 } from '../src/services/priceCalculator.ts';
+import { probeIppPrinter, sendPdfViaIpp } from './ippClient.ts';
+
+const execFileAsync = promisify(execFile);
 
 const SPOOL_DIR = path.resolve(os.tmpdir(), 'puravi-graphics-spool');
 const MAX_FILES = 20;
 const MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024;
 
+const VIRTUAL_PRINTER_PATTERNS = [
+  /onenote/i,
+  /microsoft print to pdf/i,
+  /microsoft xps/i,
+  /send to onenote/i,
+  /\bfax\b/i,
+  /adobe pdf/i,
+  /foxit.*pdf/i,
+  /cutepdf/i,
+  /pdfcreator/i,
+];
+
 export type MachineId = 'machine-1';
 export type MachineStatus = 'Available' | 'Busy' | 'Offline';
 export type JobStatus = 'Waiting' | 'Printing' | 'Completed' | 'Failed';
+export type PrinterConnectionMode = 'bridge' | 'ipp' | 'local' | 'standalone';
 
 interface MachineState {
   id: MachineId;
@@ -27,11 +45,22 @@ interface MachineState {
   completedJobs: number;
 }
 
+interface PrinterProbeSnapshot {
+  connectionMode: PrinterConnectionMode;
+  directPrintSupported: boolean;
+  printerName: string;
+  hardwareStatus: MachineStatus;
+  statusDetail: string;
+  checkedAt: number;
+}
+
 interface PrintJobRecord {
   id: string;
   idempotencyKey: string;
   fileSummary: string;
   mode: PrintMode;
+  connectionMode: PrinterConnectionMode;
+  directPrintSupported: boolean;
   totalSourcePages: number;
   selectedPagesCount: number;
   physicalSheetsPerCopy: number;
@@ -58,6 +87,8 @@ interface AssignmentDecision {
   machineName: string | null;
   queued: boolean;
   allOffline: boolean;
+  connectionMode: PrinterConnectionMode;
+  directPrintSupported: boolean;
   notificationMessage: string;
 }
 
@@ -66,6 +97,7 @@ interface SharedEngineStore {
   jobsById: Map<string, PrintJobRecord>;
   jobIdByIdempotencyKey: Map<string, string>;
   centralWaitingQueue: string[];
+  lastProbe: PrinterProbeSnapshot | null;
 }
 
 const globalStoreHost = globalThis as unknown as {
@@ -77,16 +109,267 @@ function getStore(): SharedEngineStore {
     globalStoreHost.__puraviStandaloneStore = {
       machine: {
         id: 'machine-1',
-        name: 'Wi-Fi Xerox Machine',
+        name: 'Device Wi-Fi Print',
         activeJobId: null,
         completedJobs: 0,
       },
       jobsById: new Map(),
       jobIdByIdempotencyKey: new Map(),
       centralWaitingQueue: [],
+      lastProbe: null,
     };
   }
   return globalStoreHost.__puraviStandaloneStore;
+}
+
+function getBridgeConfig(): { url: string; secret: string } | null {
+  const rawUrl = String(process.env.SHOP_PRINT_BRIDGE_URL || '').trim();
+  const secret = String(process.env.SHOP_PRINT_SECRET || '').trim();
+  if (!rawUrl || !secret) return null;
+
+  const normalizedInput = /^[a-z]+:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+  try {
+    const parsed = new URL(normalizedInput);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return {
+      url: parsed.toString().replace(/\/+$/, ''),
+      secret,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function getIppConfig(): { url: string; displayName: string } | null {
+  const rawUrl = String(process.env.DIRECT_IPP_PRINTER_URL || '').trim();
+  if (!rawUrl) return null;
+
+  try {
+    const parsed = new URL(rawUrl);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== 'http:' && proto !== 'https:' && proto !== 'ipp:' && proto !== 'ipps:') {
+      return null;
+    }
+    return {
+      url: rawUrl,
+      displayName: String(process.env.DIRECT_PRINTER_NAME || '').trim() || 'iR-ADV 4535',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isLocalWindowsPrinterEnabled(): boolean {
+  return (
+    process.platform === 'win32' &&
+    String(process.env.LOCAL_PRINTER_ENABLED || '').trim().toLowerCase() === 'true'
+  );
+}
+
+function mapWin32Status(printerStatus: unknown, workOffline: unknown): MachineStatus {
+  if (workOffline) return 'Offline';
+  const code = Number(printerStatus);
+  if (code === 4 || code === 5) return 'Busy';
+  if (code === 1 || code === 6 || code === 7) return 'Offline';
+  return 'Available';
+}
+
+async function discoverLocalWindowsPrinter(): Promise<{
+  printerName: string | null;
+  status: MachineStatus;
+}> {
+  const preferred = String(process.env.DIRECT_PRINTER_NAME || process.env.PRINTER_NAME || '').trim();
+  const psScript =
+    'Get-CimInstance Win32_Printer | Select-Object Name, Default, PrinterStatus, WorkOffline | ConvertTo-Json -Compress';
+
+  const { stdout } = await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', psScript],
+    { windowsHide: true, timeout: 5000 }
+  );
+
+  const rawText = String(stdout || '').trim();
+  if (!rawText) return { printerName: null, status: 'Offline' };
+
+  const parsed = JSON.parse(rawText) as
+    | { Name?: string; Default?: boolean; PrinterStatus?: number; WorkOffline?: boolean }
+    | Array<{ Name?: string; Default?: boolean; PrinterStatus?: number; WorkOffline?: boolean }>;
+  const rows = Array.isArray(parsed) ? parsed : [parsed];
+
+  const physical = rows
+    .filter((row) => row && typeof row.Name === 'string')
+    .filter((row) => !VIRTUAL_PRINTER_PATTERNS.some((rx) => rx.test(row.Name!)))
+    .map((row) => ({
+      name: row.Name!.trim(),
+      isDefault: Boolean(row.Default),
+      status: mapWin32Status(row.PrinterStatus, row.WorkOffline),
+    }));
+
+  if (physical.length === 0) return { printerName: null, status: 'Offline' };
+
+  let selected = null;
+  if (preferred) {
+    selected =
+      physical.find((p) => p.name.toLowerCase() === preferred.toLowerCase()) ||
+      physical.find((p) => p.name.toLowerCase().includes(preferred.toLowerCase())) ||
+      null;
+  }
+  if (!selected) {
+    selected =
+      physical.find((p) => /ir-adv|canon|xerox|ricoh|kyocera|hp|brother|epson/i.test(p.name)) ||
+      physical.find((p) => p.isDefault) ||
+      physical[0];
+  }
+
+  return {
+    printerName: selected.name,
+    status: selected.status,
+  };
+}
+
+async function probeActivePrinter(forceFresh = false): Promise<PrinterProbeSnapshot> {
+  const store = getStore();
+  const now = Date.now();
+  if (!forceFresh && store.lastProbe && now - store.lastProbe.checkedAt < 2500) {
+    return store.lastProbe;
+  }
+
+  const displayOverride = String(process.env.DIRECT_PRINTER_NAME || '').trim();
+  const bridge = getBridgeConfig();
+  if (bridge) {
+    try {
+      const resp = await fetch(`${bridge.url}/health`, {
+        headers: { 'x-print-secret': bridge.secret },
+        signal: AbortSignal.timeout(4500),
+      });
+
+      if (!resp.ok) {
+        const snapshot: PrinterProbeSnapshot = {
+          connectionMode: 'bridge',
+          directPrintSupported: true,
+          printerName: displayOverride || 'iR-ADV 4535',
+          hardwareStatus: 'Offline',
+          statusDetail:
+            resp.status === 401
+              ? 'Shop print bridge secret mismatch. Check Vercel environment settings.'
+              : `Shop print bridge returned status ${resp.status}.`,
+          checkedAt: now,
+        };
+        store.lastProbe = snapshot;
+        store.machine.name = snapshot.printerName;
+        return snapshot;
+      }
+
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        printerName?: string;
+        status?: MachineStatus;
+        message?: string;
+      };
+
+      const printerName = displayOverride || data.printerName || 'iR-ADV 4535';
+      const hardwareStatus: MachineStatus =
+        data.status === 'Available' || data.status === 'Busy' || data.status === 'Offline'
+          ? data.status
+          : data.ok
+            ? 'Available'
+            : 'Offline';
+
+      const snapshot: PrinterProbeSnapshot = {
+        connectionMode: 'bridge',
+        directPrintSupported: true,
+        printerName,
+        hardwareStatus,
+        statusDetail:
+          data.message ||
+          (hardwareStatus === 'Offline'
+            ? `${printerName} is offline or powered off.`
+            : `${printerName} is connected and ready.`),
+        checkedAt: now,
+      };
+      store.lastProbe = snapshot;
+      store.machine.name = snapshot.printerName;
+      return snapshot;
+    } catch {
+      const fallbackName = displayOverride || 'iR-ADV 4535';
+      const snapshot: PrinterProbeSnapshot = {
+        connectionMode: 'bridge',
+        directPrintSupported: true,
+        printerName: fallbackName,
+        hardwareStatus: 'Offline',
+        statusDetail: `${fallbackName} bridge is offline. Ensure the shop computer & printer are turned on.`,
+        checkedAt: now,
+      };
+      store.lastProbe = snapshot;
+      store.machine.name = snapshot.printerName;
+      return snapshot;
+    }
+  }
+
+  const ipp = getIppConfig();
+  if (ipp) {
+    const result = await probeIppPrinter(ipp.url, ipp.displayName);
+    const snapshot: PrinterProbeSnapshot = {
+      connectionMode: 'ipp',
+      directPrintSupported: true,
+      printerName: displayOverride || result.printerName,
+      hardwareStatus: result.status,
+      statusDetail: result.message,
+      checkedAt: now,
+    };
+    store.lastProbe = snapshot;
+    store.machine.name = snapshot.printerName;
+    return snapshot;
+  }
+
+  if (isLocalWindowsPrinterEnabled()) {
+    try {
+      const local = await discoverLocalWindowsPrinter();
+      const printerName = displayOverride || local.printerName || 'iR-ADV 4535';
+      const hardwareStatus: MachineStatus = local.printerName ? local.status : 'Offline';
+      const snapshot: PrinterProbeSnapshot = {
+        connectionMode: 'local',
+        directPrintSupported: true,
+        printerName,
+        hardwareStatus,
+        statusDetail:
+          hardwareStatus === 'Offline'
+            ? `${printerName} is offline or disconnected.`
+            : `${printerName} is connected on this computer.`,
+        checkedAt: now,
+      };
+      store.lastProbe = snapshot;
+      store.machine.name = snapshot.printerName;
+      return snapshot;
+    } catch {
+      const snapshot: PrinterProbeSnapshot = {
+        connectionMode: 'local',
+        directPrintSupported: true,
+        printerName: displayOverride || 'iR-ADV 4535',
+        hardwareStatus: 'Offline',
+        statusDetail: 'Unable to detect local Windows printer.',
+        checkedAt: now,
+      };
+      store.lastProbe = snapshot;
+      store.machine.name = snapshot.printerName;
+      return snapshot;
+    }
+  }
+
+  const snapshot: PrinterProbeSnapshot = {
+    connectionMode: 'standalone',
+    directPrintSupported: false,
+    printerName: 'Device Wi-Fi Print',
+    hardwareStatus: 'Available',
+    statusDetail:
+      'Your A4 print file is prepared here. Tap "Print on Wi-Fi Printer" or download the PDF to print on the shop Wi-Fi printer.',
+    checkedAt: now,
+  };
+  store.lastProbe = snapshot;
+  store.machine.name = snapshot.printerName;
+  return snapshot;
 }
 
 function ensurePathInsideBase(targetPath: string, baseDir: string): string {
@@ -125,31 +408,53 @@ function detectFileMagicType(buffer: Buffer): 'pdf' | 'jpeg' | 'png' | null {
   return null;
 }
 
-function getEffectiveMachineStatus(machine: MachineState): MachineStatus {
-  if (machine.activeJobId !== null) return 'Busy';
+function getEffectiveMachineStatus(
+  machine: MachineState,
+  probe: PrinterProbeSnapshot
+): MachineStatus {
+  if (probe.hardwareStatus === 'Offline') return 'Offline';
+  if (machine.activeJobId !== null || probe.hardwareStatus === 'Busy') return 'Busy';
   return 'Available';
 }
 
-function computeAssignmentDecision(): AssignmentDecision {
+function computeAssignmentDecision(probe: PrinterProbeSnapshot): AssignmentDecision {
   const { machine } = getStore();
-  const status = getEffectiveMachineStatus(machine);
+  const status = getEffectiveMachineStatus(machine, probe);
+
+  if (status === 'Offline') {
+    return {
+      machineId: null,
+      machineName: probe.printerName,
+      queued: false,
+      allOffline: true,
+      connectionMode: probe.connectionMode,
+      directPrintSupported: probe.directPrintSupported,
+      notificationMessage: probe.statusDetail,
+    };
+  }
 
   if (status === 'Available') {
     return {
       machineId: machine.id,
-      machineName: machine.name,
+      machineName: probe.printerName,
       queued: false,
       allOffline: false,
-      notificationMessage: 'Your print will be processed by the Wi-Fi Xerox Machine.',
+      connectionMode: probe.connectionMode,
+      directPrintSupported: probe.directPrintSupported,
+      notificationMessage: probe.directPrintSupported
+        ? `Connected to ${probe.printerName}. Confirming will send your sheets directly to the printer.`
+        : probe.statusDetail,
     };
   }
 
   return {
     machineId: null,
-    machineName: null,
+    machineName: probe.printerName,
     queued: true,
     allOffline: false,
-    notificationMessage: 'Wi-Fi Xerox Machine is currently busy. Your print is in the waiting queue.',
+    connectionMode: probe.connectionMode,
+    directPrintSupported: probe.directPrintSupported,
+    notificationMessage: `${probe.printerName} is currently busy. Your print is in the waiting queue.`,
   };
 }
 
@@ -159,13 +464,15 @@ function getQueuePosition(jobId: string): number {
   return idx === -1 ? 0 : idx + 1;
 }
 
-function serializeMachine(machine: MachineState) {
+function serializeMachine(machine: MachineState, probe: PrinterProbeSnapshot) {
   return {
     id: machine.id,
-    name: machine.name,
-    status: getEffectiveMachineStatus(machine),
+    name: probe.printerName,
+    status: getEffectiveMachineStatus(machine, probe),
     activeJobId: machine.activeJobId,
     completedJobs: machine.completedJobs,
+    connectionMode: probe.connectionMode,
+    directPrintSupported: probe.directPrintSupported,
   };
 }
 
@@ -174,6 +481,8 @@ function serializeJob(job: PrintJobRecord) {
     id: job.id,
     fileSummary: job.fileSummary,
     mode: job.mode,
+    connectionMode: job.connectionMode,
+    directPrintSupported: job.directPrintSupported,
     totalSourcePages: job.totalSourcePages,
     selectedPagesCount: job.selectedPagesCount,
     physicalSheetsPerCopy: job.physicalSheetsPerCopy,
@@ -194,6 +503,84 @@ function serializeJob(job: PrintJobRecord) {
   };
 }
 
+async function dispatchPdfToHardware(
+  probe: PrinterProbeSnapshot,
+  pdfPath: string,
+  options: { copies: number; duplex: boolean; idempotencyKey: string; jobName: string }
+): Promise<void> {
+  const safePath = ensurePathInsideBase(pdfPath, SPOOL_DIR);
+
+  if (probe.connectionMode === 'bridge') {
+    const bridge = getBridgeConfig();
+    if (!bridge) {
+      throw new Error('Shop print bridge is not configured.');
+    }
+
+    const pdfBytes = await fs.readFile(safePath);
+    const formData = new FormData();
+    formData.append(
+      'file',
+      new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }),
+      'print-job.pdf'
+    );
+    formData.append('copies', String(options.copies));
+    formData.append('duplex', String(options.duplex));
+    formData.append('printerName', probe.printerName);
+    formData.append('idempotencyKey', options.idempotencyKey);
+
+    const resp = await fetch(`${bridge.url}/print`, {
+      method: 'POST',
+      headers: {
+        'x-print-secret': bridge.secret,
+      },
+      body: formData,
+      signal: AbortSignal.timeout(25000),
+    });
+
+    if (!resp.ok) {
+      const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || `Shop print bridge failed with HTTP ${resp.status}.`);
+    }
+    return;
+  }
+
+  if (probe.connectionMode === 'ipp') {
+    const ipp = getIppConfig();
+    if (!ipp) {
+      throw new Error('Direct IPP printer URL is not configured.');
+    }
+
+    const pdfBytes = await fs.readFile(safePath);
+    const result = await sendPdfViaIpp(ipp.url, pdfBytes, {
+      copies: options.copies,
+      duplex: options.duplex,
+      jobName: options.jobName,
+      printerDisplayName: probe.printerName,
+    });
+    if (!result.accepted) {
+      throw new Error(result.message);
+    }
+    return;
+  }
+
+  if (probe.connectionMode === 'local') {
+    const localModName = 'pdf-to-printer';
+    const ptpMod = (await import(/* @vite-ignore */ localModName)) as unknown as {
+      print?: (pdf: string, opts?: Record<string, unknown>) => Promise<void>;
+      default?: { print?: (pdf: string, opts?: Record<string, unknown>) => Promise<void> };
+    };
+    const printFn = ptpMod.print ?? ptpMod.default?.print;
+    if (typeof printFn !== 'function') {
+      throw new Error('Local printer driver could not load.');
+    }
+    await printFn(safePath, {
+      printer: probe.printerName,
+      copies: options.copies,
+      side: options.duplex ? 'duplex' : 'simplex',
+    });
+  }
+}
+
 function startJobProcessing(
   job: PrintJobRecord,
   machine: MachineState,
@@ -203,10 +590,12 @@ function startJobProcessing(
   job.assignedMachineId = machine.id;
   job.assignedMachineName = machine.name;
   job.startedAt = startTime;
-  job.notificationMessage = `Printing on Wi-Fi Xerox Machine (${job.totalPhysicalSheets} ${job.totalPhysicalSheets === 1 ? 'sheet' : 'sheets'}).`;
+  job.notificationMessage = job.directPrintSupported
+    ? `Printing on ${machine.name} (${job.totalPhysicalSheets} ${job.totalPhysicalSheets === 1 ? 'sheet' : 'sheets'}).`
+    : `Preparing print file (${job.totalPhysicalSheets} ${job.totalPhysicalSheets === 1 ? 'sheet' : 'sheets'}).`;
 }
 
-async function advanceQueueState(): Promise<void> {
+async function advanceQueueState(probe: PrinterProbeSnapshot): Promise<void> {
   const { machine, jobsById, centralWaitingQueue } = getStore();
   const now = Date.now();
   let changed = true;
@@ -237,7 +626,9 @@ async function advanceQueueState(): Promise<void> {
         const finishTime = job.startedAt + totalSheets * job.perSheetMs;
         job.status = 'Completed';
         job.completedAt = Math.min(now, finishTime);
-        job.notificationMessage = 'Ready on Wi-Fi Xerox Machine. Tap "Print on Wi-Fi Printer" below to send directly from your device.';
+        job.notificationMessage = job.directPrintSupported
+          ? `Sent to ${job.assignedMachineName ?? probe.printerName}. Collect your sheets at the counter.`
+          : 'Print-ready PDF generated. Tap "Print on Wi-Fi Printer" below to send from your device.';
         machine.completedJobs += 1;
         machine.activeJobId = null;
 
@@ -252,6 +643,29 @@ async function advanceQueueState(): Promise<void> {
           const nextJobId = centralWaitingQueue.shift()!;
           const nextJob = jobsById.get(nextJobId);
           if (!nextJob) continue;
+
+          if (nextJob.directPrintSupported) {
+            try {
+              await dispatchPdfToHardware(probe, nextJob.spoolFilePath, {
+                copies: nextJob.copies,
+                duplex: nextJob.duplex,
+                idempotencyKey: nextJob.idempotencyKey,
+                jobName: nextJob.fileSummary,
+              });
+            } catch (err) {
+              nextJob.status = 'Failed';
+              nextJob.errorMessage =
+                err instanceof Error ? err.message : 'Unable to send queued job to printer.';
+              nextJob.notificationMessage = nextJob.errorMessage;
+              try {
+                await fs.unlink(ensurePathInsideBase(nextJob.spoolFilePath, SPOOL_DIR));
+              } catch {
+                // ignore
+              }
+              continue;
+            }
+          }
+
           machine.activeJobId = nextJob.id;
           startJobProcessing(nextJob, machine, finishTime);
           changed = true;
@@ -400,20 +814,22 @@ export function createPrintApiRouter(): express.Router {
 
   router.get('/machines', async (_req, res) => {
     await ensureSpoolDir();
-    await advanceQueueState();
+    const probe = await probeActivePrinter();
+    await advanceQueueState(probe);
 
     const { machine, centralWaitingQueue } = getStore();
 
     res.json({
-      machines: [serializeMachine(machine)],
-      assignment: computeAssignmentDecision(),
+      machines: [serializeMachine(machine, probe)],
+      assignment: computeAssignmentDecision(probe),
       waitingCount: centralWaitingQueue.length,
     });
   });
 
   router.get('/queue', async (_req, res) => {
     await ensureSpoolDir();
-    await advanceQueueState();
+    const probe = await probeActivePrinter();
+    await advanceQueueState(probe);
 
     const { machine, jobsById, centralWaitingQueue } = getStore();
     const recentJobs = Array.from(jobsById.values())
@@ -422,7 +838,7 @@ export function createPrintApiRouter(): express.Router {
       .map(serializeJob);
 
     res.json({
-      machines: [serializeMachine(machine)],
+      machines: [serializeMachine(machine, probe)],
       waitingCount: centralWaitingQueue.length,
       jobs: recentJobs,
     });
@@ -430,7 +846,8 @@ export function createPrintApiRouter(): express.Router {
 
   router.get('/jobs/:jobId', async (req, res) => {
     await ensureSpoolDir();
-    await advanceQueueState();
+    const probe = await probeActivePrinter();
+    await advanceQueueState(probe);
 
     const { machine, jobsById } = getStore();
     const jobId = String(req.params.jobId || '').trim();
@@ -442,7 +859,7 @@ export function createPrintApiRouter(): express.Router {
 
     res.json({
       job: serializeJob(job),
-      machines: [serializeMachine(machine)],
+      machines: [serializeMachine(machine, probe)],
     });
   });
 
@@ -454,7 +871,8 @@ export function createPrintApiRouter(): express.Router {
     ]),
     async (req, res) => {
       await ensureSpoolDir();
-      await advanceQueueState();
+      const probe = await probeActivePrinter(true);
+      await advanceQueueState(probe);
 
       const { machine, jobsById, jobIdByIdempotencyKey, centralWaitingQueue } = getStore();
       const filesMap = (req.files ?? {}) as Record<string, Express.Multer.File[]>;
@@ -477,7 +895,7 @@ export function createPrintApiRouter(): express.Router {
           res.status(200).json({
             deduplicated: true,
             job: serializeJob(existing),
-            machines: [serializeMachine(machine)],
+            machines: [serializeMachine(machine, probe)],
           });
           return;
         }
@@ -485,6 +903,13 @@ export function createPrintApiRouter(): express.Router {
         if (sourceUploads.length === 0) {
           await cleanupUploadedFiles(allTempPaths);
           res.status(400).json({ error: 'Please upload at least one PDF or image file.' });
+          return;
+        }
+
+        const decision = computeAssignmentDecision(probe);
+        if (decision.allOffline) {
+          await cleanupUploadedFiles(allTempPaths);
+          res.status(503).json({ error: decision.notificationMessage });
           return;
         }
 
@@ -595,7 +1020,6 @@ export function createPrintApiRouter(): express.Router {
           copies,
         });
 
-        const decision = computeAssignmentDecision();
         const totalSheets = Math.max(1, pricing.totalPhysicalSheets);
         const perSheetMs = Math.min(700, Math.max(250, Math.floor(4500 / totalSheets)));
 
@@ -613,6 +1037,8 @@ export function createPrintApiRouter(): express.Router {
           idempotencyKey,
           fileSummary,
           mode,
+          connectionMode: probe.connectionMode,
+          directPrintSupported: probe.directPrintSupported,
           totalSourcePages: verifiedSourcePages,
           selectedPagesCount: pricing.pagesToPrint,
           physicalSheetsPerCopy: pricing.physicalSheetsPerCopy,
@@ -622,7 +1048,7 @@ export function createPrintApiRouter(): express.Router {
           currencySymbol: pricing.currencySymbol,
           status: 'Waiting',
           assignedMachineId: decision.machineId,
-          assignedMachineName: decision.machineName,
+          assignedMachineName: decision.machineName ?? probe.printerName,
           notificationMessage: decision.notificationMessage,
           printedSheets: 0,
           perSheetMs,
@@ -634,20 +1060,40 @@ export function createPrintApiRouter(): express.Router {
           completedAt: null,
         };
 
-        jobsById.set(job.id, job);
-        jobIdByIdempotencyKey.set(idempotencyKey, job.id);
-
         if (decision.machineId && !decision.queued) {
+          if (probe.directPrintSupported) {
+            try {
+              await dispatchPdfToHardware(probe, outputPdfPath, {
+                copies: job.copies,
+                duplex: job.duplex,
+                idempotencyKey,
+                jobName: job.fileSummary,
+              });
+            } catch (err) {
+              await cleanupUploadedFiles([outputPdfPath]);
+              const errMsg =
+                err instanceof Error
+                  ? err.message
+                  : `Unable to send print job to ${probe.printerName}.`;
+              res.status(503).json({ error: errMsg });
+              return;
+            }
+          }
+
+          jobsById.set(job.id, job);
+          jobIdByIdempotencyKey.set(idempotencyKey, job.id);
           machine.activeJobId = job.id;
           startJobProcessing(job, machine);
         } else {
+          jobsById.set(job.id, job);
+          jobIdByIdempotencyKey.set(idempotencyKey, job.id);
           centralWaitingQueue.push(job.id);
         }
 
         res.status(201).json({
           deduplicated: false,
           job: serializeJob(job),
-          machines: [serializeMachine(machine)],
+          machines: [serializeMachine(machine, probe)],
         });
       } catch (err) {
         await cleanupUploadedFiles(allTempPaths);

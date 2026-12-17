@@ -69,12 +69,22 @@ export async function inspectUploadedFile(file: File): Promise<UploadedDocumentF
   let pageCount = 1;
   if (kind === 'pdf') {
     const buffer = await file.arrayBuffer();
-    const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
-    const pdf = await loadingTask.promise;
-    pageCount = pdf.numPages;
-    await pdf.cleanup();
-    if (pageCount < 1) {
-      throw new Error(`"${file.name}" does not contain any readable pages.`);
+    try {
+      const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
+      const pdf = await loadingTask.promise;
+      pageCount = pdf.numPages;
+      await pdf.cleanup();
+      if (pageCount < 1) {
+        throw new Error(`"${file.name}" does not contain any readable pages.`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/password|encrypted/i.test(msg)) {
+        throw new Error(
+          `"${file.name}" is password-protected. Please unlock or remove the password before uploading.`
+        );
+      }
+      throw err instanceof Error ? err : new Error(`Unable to read "${file.name}".`);
     }
   }
 

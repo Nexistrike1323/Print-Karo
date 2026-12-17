@@ -3,6 +3,7 @@ import type { PrintMode } from './priceCalculator.ts';
 export type MachineId = 'machine-1';
 export type MachineStatus = 'Available' | 'Busy' | 'Offline';
 export type JobStatus = 'Waiting' | 'Printing' | 'Completed' | 'Failed';
+export type PrinterConnectionMode = 'bridge' | 'ipp' | 'local' | 'standalone';
 
 export interface MachineInfo {
   id: MachineId;
@@ -10,6 +11,8 @@ export interface MachineInfo {
   status: MachineStatus;
   activeJobId: string | null;
   completedJobs: number;
+  connectionMode?: PrinterConnectionMode;
+  directPrintSupported?: boolean;
 }
 
 export interface AssignmentDecision {
@@ -17,6 +20,8 @@ export interface AssignmentDecision {
   machineName: string | null;
   queued: boolean;
   allOffline: boolean;
+  connectionMode?: PrinterConnectionMode;
+  directPrintSupported?: boolean;
   notificationMessage: string;
 }
 
@@ -30,6 +35,8 @@ export interface PrintJobInfo {
   id: string;
   fileSummary: string;
   mode: PrintMode;
+  connectionMode?: PrinterConnectionMode;
+  directPrintSupported?: boolean;
   totalSourcePages: number;
   selectedPagesCount: number;
   physicalSheetsPerCopy: number;

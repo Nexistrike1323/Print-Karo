@@ -277,7 +277,7 @@ export const Preview: React.FC<PreviewProps> = ({
               <div className="flex items-center justify-between gap-4">
                 <dt className="text-slate-600">Printer</dt>
                 <dd className="font-semibold text-slate-900 text-right">
-                  {selectedPrinterName ?? 'Wi-Fi Xerox Machine'}
+                  {selectedPrinterName ?? 'Device Wi-Fi Print'}
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-4">

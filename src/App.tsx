@@ -54,14 +54,24 @@ export default function App() {
   const [microPrintError, setMicroPrintError] = useState<string | null>(null);
 
   const [machines, setMachines] = useState<MachineInfo[]>([
-    { id: 'machine-1', name: 'Wi-Fi Xerox Machine', status: 'Available', activeJobId: null, completedJobs: 0 },
+    {
+      id: 'machine-1',
+      name: 'Checking Printer...',
+      status: 'Available',
+      activeJobId: null,
+      completedJobs: 0,
+      connectionMode: 'standalone',
+      directPrintSupported: false,
+    },
   ]);
   const [assignment, setAssignment] = useState<AssignmentDecision | null>({
     machineId: 'machine-1',
-    machineName: 'Wi-Fi Xerox Machine',
+    machineName: 'Checking Printer...',
     queued: false,
     allOffline: false,
-    notificationMessage: 'Your print will be processed by the Wi-Fi Xerox Machine.',
+    connectionMode: 'standalone',
+    directPrintSupported: false,
+    notificationMessage: 'Checking shop printer connection...',
   });
 
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() => crypto.randomUUID());
@@ -208,14 +218,19 @@ export default function App() {
             }
             const nextPrinted = Math.min(job.totalPhysicalSheets, job.printedSheets + 1);
             const done = nextPrinted >= job.totalPhysicalSheets;
+            const printerLabel = job.assignedMachineName ?? 'Shop Printer';
             return {
               ...job,
               status: done ? 'Completed' : 'Printing',
               printedSheets: nextPrinted,
               queuePosition: 0,
               notificationMessage: done
-                ? 'Ready on Wi-Fi Xerox Machine. Tap "Print on Wi-Fi Printer" below to send directly from your device.'
-                : `Printing on Wi-Fi Xerox Machine (${job.totalPhysicalSheets} ${job.totalPhysicalSheets === 1 ? 'sheet' : 'sheets'}).`,
+                ? job.directPrintSupported
+                  ? `Sent to ${printerLabel}. Collect your sheets at the counter.`
+                  : 'Print-ready PDF generated. Tap "Print on Wi-Fi Printer" below to send from your device.'
+                : job.directPrintSupported
+                  ? `Printing on ${printerLabel} (${job.totalPhysicalSheets} ${job.totalPhysicalSheets === 1 ? 'sheet' : 'sheets'}).`
+                  : `Preparing print file (${job.totalPhysicalSheets} ${job.totalPhysicalSheets === 1 ? 'sheet' : 'sheets'}).`,
             };
           };
           setActiveJob((prev) => (prev ? advanceFallback(prev) : prev));
@@ -299,10 +314,12 @@ export default function App() {
 
   const wifiPrinter = machines[0] ?? {
     id: 'machine-1' as const,
-    name: 'Wi-Fi Xerox Machine',
+    name: 'Device Wi-Fi Print',
     status: 'Available' as const,
     activeJobId: null,
     completedJobs: 0,
+    connectionMode: 'standalone' as const,
+    directPrintSupported: false,
   };
 
   return (
@@ -438,7 +455,7 @@ export default function App() {
                   <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
                     <dt className="text-xs font-medium text-slate-500">Printer</dt>
                     <dd className="mt-1 text-sm font-bold text-slate-900">
-                      {activeJob.assignedMachineName ?? 'Wi-Fi Xerox Machine'}
+                      {activeJob.assignedMachineName ?? 'Device Wi-Fi Print'}
                     </dd>
                   </div>
 
@@ -474,12 +491,12 @@ export default function App() {
                   </p>
                 )}
 
-                {printPdfUrl && (
+                {printPdfUrl && !activeJob.directPrintSupported && (
                   <iframe
                     ref={printFrameRef}
                     src={printPdfUrl}
                     title="Print-Ready A4 Document"
-                    className="sr-only"
+                    className="pointer-events-none fixed -left-[9999px] top-0 h-[1123px] w-[794px] opacity-0"
                   />
                 )}
 
@@ -487,14 +504,27 @@ export default function App() {
                   <div className="flex flex-wrap items-center gap-3">
                     {printPdfUrl && (
                       <>
-                        <button
-                          type="button"
-                          onClick={triggerNativeWifiPrint}
-                          className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:from-emerald-700 hover:to-teal-700 whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          <Printer className="h-4 w-4 shrink-0" aria-hidden="true" />
-                          <span>Print on Wi-Fi Printer</span>
-                        </button>
+                        {!activeJob.directPrintSupported && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={triggerNativeWifiPrint}
+                              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:from-emerald-700 hover:to-teal-700 whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <Printer className="h-4 w-4 shrink-0" aria-hidden="true" />
+                              <span>Print on Wi-Fi Printer</span>
+                            </button>
+
+                            <a
+                              href={printPdfUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-5 py-2.5 text-sm font-semibold text-emerald-900 transition-colors hover:bg-emerald-100 whitespace-nowrap shrink-0"
+                            >
+                              <span>Open A4 PDF</span>
+                            </a>
+                          </>
+                        )}
 
                         <a
                           href={printPdfUrl}
@@ -535,7 +565,7 @@ export default function App() {
                           </p>
                           <p className="text-xs text-slate-500 tabular-nums">
                             <span className="font-mono">{job.id}</span> ·{' '}
-                            {job.assignedMachineName ?? 'Wi-Fi Xerox Machine'} ·{' '}
+                            {job.assignedMachineName ?? 'Device Wi-Fi Print'} ·{' '}
                             {job.printedSheets}/{job.totalPhysicalSheets} sheets
                             {job.status === 'Waiting' && job.queuePosition > 0
                               ? ` · Queue #${job.queuePosition}`
