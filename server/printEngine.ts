@@ -560,8 +560,28 @@ async function processOsSpoolerJob(jobId: string): Promise<void> {
       }
       job.printedSheets = job.totalPhysicalSheets;
     } else if (machine.osPrinterName && process.platform === 'win32') {
-      const { print } = await import('pdf-to-printer');
-      await print(safePdfPath, {
+      type PdfToPrinterFn = (
+        pdf: string,
+        options?: {
+          printer?: string;
+          copies?: number;
+          paperSize?: string;
+          side?: 'duplex' | 'duplexshort' | 'duplexlong' | 'simplex';
+          silent?: boolean;
+        }
+      ) => Promise<void>;
+
+      const ptpMod = (await import('pdf-to-printer')) as unknown as {
+        print?: PdfToPrinterFn;
+        default?: { print?: PdfToPrinterFn };
+      };
+      const printFn =
+        typeof ptpMod.print === 'function' ? ptpMod.print : ptpMod.default?.print;
+      if (typeof printFn !== 'function') {
+        throw new Error('Windows print helper could not be loaded.');
+      }
+
+      await printFn(safePdfPath, {
         printer: machine.osPrinterName,
         copies: job.copies,
         paperSize: 'A4',
