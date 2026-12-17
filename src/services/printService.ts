@@ -1,6 +1,6 @@
 import type { PrintMode } from './priceCalculator.ts';
 
-export type MachineId = 'machine-1' | 'machine-2';
+export type MachineId = 'machine-1';
 export type MachineStatus = 'Available' | 'Busy' | 'Offline';
 export type JobStatus = 'Waiting' | 'Printing' | 'Completed' | 'Failed';
 
@@ -57,7 +57,6 @@ export interface SubmitPrintJobPayload {
   customDuplex?: boolean;
   copies: number;
   microPrintPdfBlob?: Blob | null;
-  preferredMachineId?: MachineId | null;
 }
 
 export interface SubmitPrintJobResponse {
@@ -72,17 +71,12 @@ export interface QueueResponse {
   jobs: PrintJobInfo[];
 }
 
-export async function fetchMachinesStatus(
-  preferredMachineId?: MachineId | null
-): Promise<MachinesResponse> {
-  const query = preferredMachineId
-    ? `?preferred=${encodeURIComponent(preferredMachineId)}`
-    : '';
-  const response = await fetch(`/api/machines${query}`, {
+export async function fetchMachinesStatus(): Promise<MachinesResponse> {
+  const response = await fetch('/api/machines', {
     cache: 'no-store',
   });
   if (!response.ok) {
-    throw new Error('Unable to reach local print service.');
+    throw new Error('Unable to reach print service.');
   }
   return response.json() as Promise<MachinesResponse>;
 }
@@ -117,9 +111,6 @@ export async function submitPrintJob(
   formData.append('mode', payload.mode);
   formData.append('copies', String(payload.copies));
 
-  if (payload.preferredMachineId) {
-    formData.append('preferredMachineId', payload.preferredMachineId);
-  }
   if (payload.customRange) {
     formData.append('customRange', payload.customRange);
   }
@@ -140,9 +131,21 @@ export async function submitPrintJob(
     body: formData,
   });
 
-  const data = (await response.json()) as SubmitPrintJobResponse & { error?: string };
-  if (!response.ok) {
-    throw new Error(data.error || 'Failed to submit print job.');
+  if (response.status === 413) {
+    throw new Error(
+      'Upload exceeds the 4.5 MB cloud serverless upload limit. Upload smaller files or split large PDFs.'
+    );
+  }
+
+  let data: (SubmitPrintJobResponse & { error?: string }) | null = null;
+  try {
+    data = (await response.json()) as SubmitPrintJobResponse & { error?: string };
+  } catch {
+    throw new Error('Unable to submit print job right now. Please try again.');
+  }
+
+  if (!response.ok || !data) {
+    throw new Error(data?.error || 'Failed to submit print job.');
   }
   return data;
 }

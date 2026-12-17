@@ -8,7 +8,6 @@ import {
 interface UploadProps {
   files: UploadedDocumentFile[];
   onFilesChange: (files: UploadedDocumentFile[]) => void;
-  onBack: () => void;
   onNext: () => void;
 }
 
@@ -18,12 +17,7 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export const Upload: React.FC<UploadProps> = ({
-  files,
-  onFilesChange,
-  onBack,
-  onNext,
-}) => {
+export const Upload: React.FC<UploadProps> = ({ files, onFilesChange, onNext }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isReading, setIsReading] = useState(false);
@@ -127,7 +121,7 @@ export const Upload: React.FC<UploadProps> = ({
           </h2>
 
           <p className="mt-2 text-sm text-slate-600">
-            Drag and drop files here, or tap the button below to select PDF, JPG, JPEG, or PNG files from iOS or Android.
+            Drag and drop files here, or tap below to upload PDF, JPG, JPEG, or PNG files from any network (no shop Wi-Fi needed).
           </p>
 
           <button
@@ -140,7 +134,7 @@ export const Upload: React.FC<UploadProps> = ({
           </button>
 
           <p className="mt-3 text-xs font-medium text-blue-700">
-            Supports multiple PDFs and multiple photos in one job
+            Supports multiple PDFs and multiple photos in one job · Works on iOS &amp; Android
           </p>
         </div>
       </div>
@@ -154,7 +148,7 @@ export const Upload: React.FC<UploadProps> = ({
         </div>
       )}
 
-      {files.length > 0 ? (
+      {files.length > 0 && (
         <div className="rounded-2xl border border-slate-200 bg-white shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 bg-slate-50/70 px-5 py-4 rounded-t-2xl">
             <div className="text-sm font-semibold text-slate-900">
@@ -216,33 +210,16 @@ export const Upload: React.FC<UploadProps> = ({
             ))}
           </ul>
 
-          <div className="flex items-center justify-between gap-4 border-t border-slate-200 px-5 py-4">
-            <button
-              type="button"
-              onClick={onBack}
-              className="inline-flex min-h-[44px] items-center justify-center rounded-xl border border-slate-300 bg-white px-6 py-2.5 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Back
-            </button>
+          <div className="flex items-center justify-end border-t border-slate-200 px-5 py-4">
             <button
               type="button"
               disabled={isReading || totalPages === 0}
               onClick={onNext}
-              className="inline-flex min-h-[44px] items-center justify-center rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 px-6 py-2.5 text-sm font-semibold text-white transition-colors hover:from-blue-700 hover:to-indigo-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex min-h-[44px] items-center justify-center rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 px-8 py-2.5 text-sm font-semibold text-white transition-colors hover:from-blue-700 hover:to-indigo-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
             >
               Next
             </button>
           </div>
-        </div>
-      ) : (
-        <div className="flex items-center justify-start">
-          <button
-            type="button"
-            onClick={onBack}
-            className="inline-flex min-h-[44px] items-center justify-center rounded-xl border border-slate-300 bg-white px-6 py-2.5 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Back to Printer Setup
-          </button>
         </div>
       )}
     </section>

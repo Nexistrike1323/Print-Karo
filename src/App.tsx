@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertCircle, CheckCircle2, Clock, Printer } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Clock, Printer, Wifi } from 'lucide-react';
 import { Preview } from './components/Preview.tsx';
-import { PrinterSetup } from './components/PrinterSetup.tsx';
 import { PrintOptions } from './components/PrintOptions.tsx';
 import { Upload } from './components/Upload.tsx';
 import {
@@ -15,7 +14,6 @@ import {
   fetchMachinesStatus,
   submitPrintJob,
   type AssignmentDecision,
-  type MachineId,
   type MachineInfo,
   type PrintJobInfo,
 } from './services/printService.ts';
@@ -27,7 +25,7 @@ import {
   type UploadedDocumentFile,
 } from './utils/documentProcessor.ts';
 
-type WorkflowStep = 'setup' | 'upload' | 'options' | 'preview' | 'status';
+type WorkflowStep = 'upload' | 'options' | 'preview' | 'status';
 
 function getJobStatusTone(status: PrintJobInfo['status']): string {
   switch (status) {
@@ -43,7 +41,7 @@ function getJobStatusTone(status: PrintJobInfo['status']): string {
 }
 
 export default function App() {
-  const [step, setStep] = useState<WorkflowStep>('setup');
+  const [step, setStep] = useState<WorkflowStep>('upload');
   const [uploadedFiles, setUploadedFiles] = useState<UploadedDocumentFile[]>([]);
   const [mode, setMode] = useState<PrintMode>('single_side');
   const [customRange, setCustomRange] = useState<string>('');
@@ -55,12 +53,9 @@ export default function App() {
   const [microPrintError, setMicroPrintError] = useState<string | null>(null);
 
   const [machines, setMachines] = useState<MachineInfo[]>([
-    { id: 'machine-1', name: 'Xerox Machine 1', status: 'Available', activeJobId: null, completedJobs: 0 },
-    { id: 'machine-2', name: 'Xerox Machine 2', status: 'Available', activeJobId: null, completedJobs: 0 },
+    { id: 'machine-1', name: 'Wi-Fi Xerox Machine', status: 'Available', activeJobId: null, completedJobs: 0 },
   ]);
-  const [selectedMachineId, setSelectedMachineId] = useState<MachineId | null>('machine-1');
   const [assignment, setAssignment] = useState<AssignmentDecision | null>(null);
-  const [serviceUnavailable, setServiceUnavailable] = useState<boolean>(false);
 
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() => crypto.randomUUID());
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
@@ -85,7 +80,7 @@ export default function App() {
   useEffect(() => {
     setIdempotencyKey(crypto.randomUUID());
     setSubmitError(null);
-  }, [uploadedFiles, mode, customRange, customDuplex, copies, selectedMachineId]);
+  }, [uploadedFiles, mode, customRange, customDuplex, copies]);
 
   // Automatically generate 9-items-per-A4 Micro Print sheets when Micro Print is selected
   useEffect(() => {
@@ -149,37 +144,22 @@ export default function App() {
 
   const pollMachines = useCallback(async () => {
     try {
-      const data = await fetchMachinesStatus(selectedMachineId);
+      const data = await fetchMachinesStatus();
       setMachines(data.machines);
       setAssignment(data.assignment);
-      setServiceUnavailable(false);
-
-      // Auto-select first available printer if current selection is null or offline
-      setSelectedMachineId((current) => {
-        const currentMachine = data.machines.find((m) => m.id === current);
-        if (currentMachine && currentMachine.status !== 'Offline') {
-          return current;
-        }
-        const firstAvailable = data.machines.find((m) => m.status === 'Available');
-        if (firstAvailable) return firstAvailable.id;
-        const firstOnline = data.machines.find((m) => m.status !== 'Offline');
-        return firstOnline ? firstOnline.id : null;
-      });
     } catch {
-      setServiceUnavailable(true);
+      // Keep UI responsive even during transient network delays
     }
-  }, [selectedMachineId]);
+  }, []);
 
-  // Poll machine status on initial load and every 2 seconds
   useEffect(() => {
     void pollMachines();
     const timer = window.setInterval(() => {
       void pollMachines();
-    }, 2000);
+    }, 2500);
     return () => window.clearInterval(timer);
   }, [pollMachines]);
 
-  // Poll active and in-progress submitted jobs until terminal state (Completed / Failed)
   useEffect(() => {
     const activeIds = new Set<string>();
     if (activeJob && (activeJob.status === 'Waiting' || activeJob.status === 'Printing')) {
@@ -226,7 +206,6 @@ export default function App() {
         customDuplex: mode === 'custom_pages' ? customDuplex : undefined,
         copies,
         microPrintPdfBlob: mode === 'micro_print' ? microPrintPackage?.pdfBlob ?? null : null,
-        preferredMachineId: selectedMachineId,
       });
 
       setMachines(result.machines);
@@ -258,13 +237,18 @@ export default function App() {
     setStep('upload');
   }
 
-  const selectedPrinterName =
-    machines.find((m) => m.id === selectedMachineId)?.name ?? null;
+  const wifiPrinter = machines[0] ?? {
+    id: 'machine-1' as const,
+    name: 'Wi-Fi Xerox Machine',
+    status: 'Available' as const,
+    activeJobId: null,
+    completedJobs: 0,
+  };
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-blue-50/80 via-slate-50 to-indigo-50/60 text-slate-900">
       <div className="mx-auto max-w-5xl px-4 py-6 sm:px-6 sm:py-8">
-        {/* Top Brand Header: PRINT KARO tool at PURAVI GRAPHICS shop */}
+        {/* Top Brand Header */}
         <header className="rounded-2xl border border-blue-200/80 bg-white px-6 py-5 shadow-xs">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-center gap-3.5">
@@ -281,32 +265,27 @@ export default function App() {
               </div>
             </div>
 
-            {selectedPrinterName && step !== 'setup' && step !== 'status' && (
-              <button
-                type="button"
-                onClick={() => setStep('setup')}
-                className="inline-flex items-center gap-2 self-start rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 transition-colors sm:self-auto whitespace-nowrap shrink-0 cursor-pointer"
+            <div className="flex items-center gap-2 text-xs font-semibold text-slate-600 whitespace-nowrap shrink-0">
+              <Wifi className="h-4 w-4 text-blue-600" aria-hidden="true" />
+              <span>{wifiPrinter.name}</span>
+              <span aria-hidden="true">·</span>
+              <span
+                className={
+                  wifiPrinter.status === 'Available'
+                    ? 'text-emerald-700'
+                    : wifiPrinter.status === 'Busy'
+                      ? 'text-amber-700'
+                      : 'text-red-700'
+                }
               >
-                <Printer className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>Printer: {selectedPrinterName} (Change)</span>
-              </button>
-            )}
+                {wifiPrinter.status}
+              </span>
+            </div>
           </div>
         </header>
 
         {/* Main Single-Page Workflow */}
         <main className="mt-6">
-          {step === 'setup' && (
-            <PrinterSetup
-              machines={machines}
-              selectedMachineId={selectedMachineId}
-              onSelectMachine={setSelectedMachineId}
-              onRefreshPrinters={pollMachines}
-              serviceUnavailable={serviceUnavailable}
-              onContinue={() => setStep('upload')}
-            />
-          )}
-
           {step === 'upload' && (
             <Upload
               files={uploadedFiles}
@@ -314,7 +293,6 @@ export default function App() {
                 setUploadedFiles(nextFiles);
                 setCustomRange('');
               }}
-              onBack={() => setStep('setup')}
               onNext={() => setStep('options')}
             />
           )}
@@ -347,7 +325,7 @@ export default function App() {
               microPrintPackage={microPrintPackage}
               priceResult={priceResult}
               assignment={assignment}
-              selectedPrinterName={selectedPrinterName}
+              selectedPrinterName={wifiPrinter.name}
               isSubmitting={isSubmitting}
               submitError={submitError}
               onBack={() => setStep('options')}
@@ -398,9 +376,9 @@ export default function App() {
 
                 <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
                   <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
-                    <dt className="text-xs font-medium text-slate-500">Selected Machine</dt>
+                    <dt className="text-xs font-medium text-slate-500">Printer</dt>
                     <dd className="mt-1 text-sm font-bold text-slate-900">
-                      {activeJob.assignedMachineName ?? 'Pending Next Available Machine'}
+                      {activeJob.assignedMachineName ?? 'Wi-Fi Xerox Machine'}
                     </dd>
                   </div>
 
@@ -410,7 +388,7 @@ export default function App() {
                       {activeJob.status === 'Waiting'
                         ? `#${activeJob.queuePosition} in queue`
                         : activeJob.status === 'Printing'
-                          ? 'Active on machine'
+                          ? 'Active on printer'
                           : 'Finished'}
                     </dd>
                   </div>
@@ -464,7 +442,7 @@ export default function App() {
                           </p>
                           <p className="text-xs text-slate-500 tabular-nums">
                             <span className="font-mono">{job.id}</span> ·{' '}
-                            {job.assignedMachineName ?? 'Shared Waiting Queue'} ·{' '}
+                            {job.assignedMachineName ?? 'Wi-Fi Xerox Machine'} ·{' '}
                             {job.printedSheets}/{job.totalPhysicalSheets} sheets
                             {job.status === 'Waiting' && job.queuePosition > 0
                               ? ` · Queue #${job.queuePosition}`

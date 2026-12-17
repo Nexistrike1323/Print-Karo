@@ -89,7 +89,7 @@ export const PrintOptions: React.FC<PrintOptionsProps> = ({
       id: 'custom_pages',
       title: 'Option 3: Custom Pages',
       description: 'Enter specific page numbers (1, 3, 5, 8) or page ranges (1-10).',
-      rateText: `${formatCurrency(
+      rateText: `Starts from ${formatCurrency(
         customDuplex
           ? PRICING_CONFIG.customPages.doubleSidePricePerSheet
           : PRICING_CONFIG.customPages.singleSidePricePerPage
