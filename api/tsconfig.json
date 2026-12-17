@@ -1,0 +1,7 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"]
+  },
+  "include": ["./**/*.ts", "../server/**/*.ts", "../src/config/**/*.ts", "../src/services/priceCalculator.ts"]
+}
