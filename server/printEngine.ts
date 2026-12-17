@@ -140,20 +140,44 @@ function detectFileMagicType(buffer: Buffer): 'pdf' | 'jpeg' | 'png' | null {
   return null;
 }
 
+function isVirtualPrinterName(name: string): boolean {
+  return /(onenote|microsoft print to pdf|microsoft xps|fax|adobe pdf|foxit.*pdf|cutepdf|anydesk printer|pdfcreator|nitro pdf)/i.test(
+    name
+  );
+}
+
 function bindDiscoveredOsPrinter(
-  discovered: Array<{ name: string; online: boolean; busy: boolean }>
+  discovered: Array<{ name: string; online: boolean; busy: boolean; isDefault?: boolean }>
 ): void {
   const { machine } = getStore();
   const targetName = process.env.PRINTER_1_NAME?.trim();
-  const match = targetName
-    ? discovered.find((d) => d.name.toLowerCase() === targetName.toLowerCase()) ?? null
-    : discovered[0] ?? null;
+
+  let match: { name: string; online: boolean; busy: boolean; isDefault?: boolean } | null = null;
+  if (targetName) {
+    match = discovered.find((d) => d.name.toLowerCase() === targetName.toLowerCase()) ?? null;
+  } else {
+    const physicalPrinters = discovered.filter((d) => !isVirtualPrinterName(d.name));
+    match =
+      physicalPrinters.find((d) => d.isDefault && d.online) ??
+      physicalPrinters.find((d) => d.isDefault) ??
+      physicalPrinters.find((d) => d.online) ??
+      physicalPrinters[0] ??
+      null;
+  }
 
   if (match) {
+    if (machine.osPrinterName !== match.name) {
+      console.log(`Bound Wi-Fi Xerox printer: "${match.name}"`);
+    }
     machine.osPrinterName = match.name;
     machine.connectionType = 'os_spooler';
     machine.osOnline = process.env.PRINTER_1_OFFLINE === 'true' ? false : match.online;
     machine.osBusy = match.busy;
+  } else {
+    machine.osPrinterName = null;
+    machine.connectionType = 'local_driver';
+    machine.osOnline = process.env.PRINTER_1_OFFLINE !== 'true';
+    machine.osBusy = false;
   }
 }
 
@@ -178,12 +202,17 @@ export async function refreshOsPrinters(force = false): Promise<void> {
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          'Get-Printer | Select-Object Name,PrinterStatus | ConvertTo-Json -Compress',
+          'Get-CimInstance Win32_Printer | Select-Object Name,Default,WorkOffline,PrinterStatus | ConvertTo-Json -Compress',
         ],
-        { timeout: 2500 }
+        { timeout: 3000 }
       );
       const parsed = JSON.parse(stdout.trim() || '[]');
-      const list: Array<{ Name?: string; PrinterStatus?: string | number }> = Array.isArray(parsed)
+      const list: Array<{
+        Name?: string;
+        Default?: boolean;
+        WorkOffline?: boolean;
+        PrinterStatus?: string | number;
+      }> = Array.isArray(parsed)
         ? parsed
         : parsed && typeof parsed === 'object'
           ? [parsed]
@@ -193,12 +222,23 @@ export async function refreshOsPrinters(force = false): Promise<void> {
           list
             .filter((p) => typeof p.Name === 'string' && p.Name.length > 0)
             .map((p) => {
+              const statusNum = Number(p.PrinterStatus);
               const statusStr = String(p.PrinterStatus ?? '').toLowerCase();
               const isOffline =
-                statusStr.includes('offline') || statusStr.includes('error') || statusStr === '7';
+                Boolean(p.WorkOffline) ||
+                statusNum === 7 ||
+                statusStr.includes('offline') ||
+                statusStr.includes('error');
               const isBusy =
-                statusStr.includes('printing') || statusStr.includes('busy') || statusStr === '4';
-              return { name: String(p.Name), online: !isOffline, busy: isBusy };
+                statusNum === 4 ||
+                statusStr.includes('printing') ||
+                statusStr.includes('busy');
+              return {
+                name: String(p.Name),
+                online: !isOffline,
+                busy: isBusy,
+                isDefault: Boolean(p.Default),
+              };
             })
         );
       }
@@ -520,16 +560,14 @@ async function processOsSpoolerJob(jobId: string): Promise<void> {
       }
       job.printedSheets = job.totalPhysicalSheets;
     } else if (machine.osPrinterName && process.platform === 'win32') {
-      await execFileAsync(
-        'powershell',
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          `Start-Process -FilePath '${safePdfPath.replace(/'/g, "''")}' -Verb PrintTo -ArgumentList '${machine.osPrinterName.replace(/'/g, "''")}' -WindowStyle Hidden`,
-        ],
-        { timeout: 15000 }
-      );
+      const { print } = await import('pdf-to-printer');
+      await print(safePdfPath, {
+        printer: machine.osPrinterName,
+        copies: job.copies,
+        paperSize: 'A4',
+        side: job.duplex ? 'duplex' : 'simplex',
+        silent: true,
+      });
       job.printedSheets = job.totalPhysicalSheets;
     }
 
@@ -538,10 +576,12 @@ async function processOsSpoolerJob(jobId: string): Promise<void> {
     job.notificationMessage = 'Completed on Wi-Fi Xerox Machine. Please collect your printouts.';
     machine.completedJobs += 1;
   } catch (err) {
+    console.error('[Wi-Fi Xerox Spooler Error]', err);
     job.status = 'Failed';
     job.completedAt = Date.now();
-    job.errorMessage = err instanceof Error ? err.message : 'Printing failed.';
-    job.notificationMessage = `Print failed on Wi-Fi Xerox Machine: ${job.errorMessage}`;
+    job.errorMessage =
+      'The printer could not complete this job. Please ask the shop counter to check the printer.';
+    job.notificationMessage = 'Print failed on Wi-Fi Xerox Machine.';
   } finally {
     machine.activeJobId = null;
     try {
