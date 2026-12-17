@@ -2,15 +2,13 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import { createPrintApiRouter, refreshOsPrinters } from './server/printEngine.ts';
+import { createPrintApiRouter } from './server/printEngine.ts';
 
 dotenv.config();
 
 const PORT = Number(process.env.PORT) || 3000;
 
 async function startServer() {
-  await refreshOsPrinters(true);
-
   const app = express();
   app.use('/api', createPrintApiRouter());
 
@@ -29,7 +27,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`PRINT KARO (PURAVI GRAPHICS) server listening on http://0.0.0.0:${PORT}`);
+    console.log(`PRINT KARO (PURAVI GRAPHICS) listening on http://0.0.0.0:${PORT}`);
   });
 }
 

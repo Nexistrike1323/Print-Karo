@@ -1,9 +1,7 @@
-import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import express from 'express';
 import multer from 'multer';
 import { PDFDocument } from 'pdf-lib';
@@ -13,8 +11,6 @@ import {
   parsePageRanges,
   type PrintMode,
 } from '../src/services/priceCalculator.ts';
-
-const execFileAsync = promisify(execFile);
 
 const SPOOL_DIR = path.resolve(os.tmpdir(), 'puravi-graphics-spool');
 const MAX_FILES = 20;
@@ -27,10 +23,6 @@ export type JobStatus = 'Waiting' | 'Printing' | 'Completed' | 'Failed';
 interface MachineState {
   id: MachineId;
   name: string;
-  osPrinterName: string | null;
-  connectionType: 'os_spooler' | 'local_driver';
-  osOnline: boolean;
-  osBusy: boolean;
   activeJobId: string | null;
   completedJobs: number;
 }
@@ -54,7 +46,6 @@ interface PrintJobRecord {
   printedSheets: number;
   perSheetMs: number;
   spoolFilePath: string;
-  osSpoolJobId: string | null;
   duplex: boolean;
   errorMessage: string | null;
   createdAt: number;
@@ -75,33 +66,27 @@ interface SharedEngineStore {
   jobsById: Map<string, PrintJobRecord>;
   jobIdByIdempotencyKey: Map<string, string>;
   centralWaitingQueue: string[];
-  lastPollTimestamp: number;
 }
 
 const globalStoreHost = globalThis as unknown as {
-  __puraviSinglePrinterStore?: SharedEngineStore;
+  __puraviStandaloneStore?: SharedEngineStore;
 };
 
 function getStore(): SharedEngineStore {
-  if (!globalStoreHost.__puraviSinglePrinterStore) {
-    globalStoreHost.__puraviSinglePrinterStore = {
+  if (!globalStoreHost.__puraviStandaloneStore) {
+    globalStoreHost.__puraviStandaloneStore = {
       machine: {
         id: 'machine-1',
         name: 'Wi-Fi Xerox Machine',
-        osPrinterName: process.env.PRINTER_1_NAME?.trim() || null,
-        connectionType: 'local_driver',
-        osOnline: process.env.PRINTER_1_OFFLINE !== 'true',
-        osBusy: false,
         activeJobId: null,
         completedJobs: 0,
       },
       jobsById: new Map(),
       jobIdByIdempotencyKey: new Map(),
       centralWaitingQueue: [],
-      lastPollTimestamp: 0,
     };
   }
-  return globalStoreHost.__puraviSinglePrinterStore;
+  return globalStoreHost.__puraviStandaloneStore;
 }
 
 function ensurePathInsideBase(targetPath: string, baseDir: string): string {
@@ -140,152 +125,14 @@ function detectFileMagicType(buffer: Buffer): 'pdf' | 'jpeg' | 'png' | null {
   return null;
 }
 
-function isVirtualPrinterName(name: string): boolean {
-  return /(onenote|microsoft print to pdf|microsoft xps|fax|adobe pdf|foxit.*pdf|cutepdf|anydesk printer|pdfcreator|nitro pdf)/i.test(
-    name
-  );
-}
-
-function bindDiscoveredOsPrinter(
-  discovered: Array<{ name: string; online: boolean; busy: boolean; isDefault?: boolean }>
-): void {
-  const { machine } = getStore();
-  const targetName = process.env.PRINTER_1_NAME?.trim();
-
-  let match: { name: string; online: boolean; busy: boolean; isDefault?: boolean } | null = null;
-  if (targetName) {
-    match = discovered.find((d) => d.name.toLowerCase() === targetName.toLowerCase()) ?? null;
-  } else {
-    const physicalPrinters = discovered.filter((d) => !isVirtualPrinterName(d.name));
-    match =
-      physicalPrinters.find((d) => d.isDefault && d.online) ??
-      physicalPrinters.find((d) => d.isDefault) ??
-      physicalPrinters.find((d) => d.online) ??
-      physicalPrinters[0] ??
-      null;
-  }
-
-  if (match) {
-    if (machine.osPrinterName !== match.name) {
-      console.log(`Bound Wi-Fi Xerox printer: "${match.name}"`);
-    }
-    machine.osPrinterName = match.name;
-    machine.connectionType = 'os_spooler';
-    machine.osOnline = process.env.PRINTER_1_OFFLINE === 'true' ? false : match.online;
-    machine.osBusy = match.busy;
-  } else {
-    machine.osPrinterName = null;
-    machine.connectionType = 'local_driver';
-    machine.osOnline = process.env.PRINTER_1_OFFLINE !== 'true';
-    machine.osBusy = false;
-  }
-}
-
-export async function refreshOsPrinters(force = false): Promise<void> {
-  const store = getStore();
-  const now = Date.now();
-  if (!force && now - store.lastPollTimestamp < 1500) {
-    return;
-  }
-  store.lastPollTimestamp = now;
-
-  if (process.env.VERCEL === '1') {
-    store.machine.osOnline = process.env.PRINTER_1_OFFLINE !== 'true';
-    return;
-  }
-
-  try {
-    if (process.platform === 'win32') {
-      const { stdout } = await execFileAsync(
-        'powershell',
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          'Get-CimInstance Win32_Printer | Select-Object Name,Default,WorkOffline,PrinterStatus | ConvertTo-Json -Compress',
-        ],
-        { timeout: 3000 }
-      );
-      const parsed = JSON.parse(stdout.trim() || '[]');
-      const list: Array<{
-        Name?: string;
-        Default?: boolean;
-        WorkOffline?: boolean;
-        PrinterStatus?: string | number;
-      }> = Array.isArray(parsed)
-        ? parsed
-        : parsed && typeof parsed === 'object'
-          ? [parsed]
-          : [];
-      if (list.length > 0) {
-        bindDiscoveredOsPrinter(
-          list
-            .filter((p) => typeof p.Name === 'string' && p.Name.length > 0)
-            .map((p) => {
-              const statusNum = Number(p.PrinterStatus);
-              const statusStr = String(p.PrinterStatus ?? '').toLowerCase();
-              const isOffline =
-                Boolean(p.WorkOffline) ||
-                statusNum === 7 ||
-                statusStr.includes('offline') ||
-                statusStr.includes('error');
-              const isBusy =
-                statusNum === 4 ||
-                statusStr.includes('printing') ||
-                statusStr.includes('busy');
-              return {
-                name: String(p.Name),
-                online: !isOffline,
-                busy: isBusy,
-                isDefault: Boolean(p.Default),
-              };
-            })
-        );
-      }
-      return;
-    }
-
-    const { stdout } = await execFileAsync('lpstat', ['-p'], { timeout: 2000 });
-    const discovered: Array<{ name: string; online: boolean; busy: boolean }> = [];
-    for (const line of stdout.split('\n')) {
-      const trimmed = line.trim();
-      const match = /^printer\s+(\S+)\s+(.*)$/i.exec(trimmed);
-      if (!match) continue;
-      const printerName = match[1];
-      const rest = match[2].toLowerCase();
-      const isOffline =
-        rest.includes('disabled') || rest.includes('offline') || rest.includes('not accepting');
-      const isBusy = rest.includes('now printing') || rest.includes('printing');
-      discovered.push({ name: printerName, online: !isOffline, busy: isBusy });
-    }
-
-    if (discovered.length > 0) {
-      bindDiscoveredOsPrinter(discovered);
-    }
-  } catch {
-    store.machine.osOnline = process.env.PRINTER_1_OFFLINE !== 'true';
-  }
-}
-
 function getEffectiveMachineStatus(machine: MachineState): MachineStatus {
-  if (!machine.osOnline) return 'Offline';
-  if (machine.activeJobId !== null || machine.osBusy) return 'Busy';
+  if (machine.activeJobId !== null) return 'Busy';
   return 'Available';
 }
 
 function computeAssignmentDecision(): AssignmentDecision {
   const { machine } = getStore();
   const status = getEffectiveMachineStatus(machine);
-
-  if (status === 'Offline') {
-    return {
-      machineId: null,
-      machineName: null,
-      queued: false,
-      allOffline: true,
-      notificationMessage: 'Wi-Fi Xerox Machine is currently offline. Please check with the counter.',
-    };
-  }
 
   if (status === 'Available') {
     return {
@@ -347,7 +194,7 @@ function serializeJob(job: PrintJobRecord) {
   };
 }
 
-function startLocalDriverJob(
+function startJobProcessing(
   job: PrintJobRecord,
   machine: MachineState,
   startTime = Date.now()
@@ -359,7 +206,7 @@ function startLocalDriverJob(
   job.notificationMessage = `Printing on Wi-Fi Xerox Machine (${job.totalPhysicalSheets} ${job.totalPhysicalSheets === 1 ? 'sheet' : 'sheets'}).`;
 }
 
-async function advanceDeterministicQueueState(): Promise<void> {
+async function advanceQueueState(): Promise<void> {
   const { machine, jobsById, centralWaitingQueue } = getStore();
   const now = Date.now();
   let changed = true;
@@ -367,7 +214,7 @@ async function advanceDeterministicQueueState(): Promise<void> {
   while (changed) {
     changed = false;
 
-    if (!machine.activeJobId || machine.connectionType === 'os_spooler') {
+    if (!machine.activeJobId) {
       continue;
     }
 
@@ -390,7 +237,7 @@ async function advanceDeterministicQueueState(): Promise<void> {
         const finishTime = job.startedAt + totalSheets * job.perSheetMs;
         job.status = 'Completed';
         job.completedAt = Math.min(now, finishTime);
-        job.notificationMessage = 'Completed on Wi-Fi Xerox Machine. Please collect your printouts.';
+        job.notificationMessage = 'Ready on Wi-Fi Xerox Machine. Tap "Print on Wi-Fi Printer" below to send directly from your device.';
         machine.completedJobs += 1;
         machine.activeJobId = null;
 
@@ -406,7 +253,7 @@ async function advanceDeterministicQueueState(): Promise<void> {
           const nextJob = jobsById.get(nextJobId);
           if (!nextJob) continue;
           machine.activeJobId = nextJob.id;
-          startLocalDriverJob(nextJob, machine, finishTime);
+          startJobProcessing(nextJob, machine, finishTime);
           changed = true;
           break;
         }
@@ -415,7 +262,7 @@ async function advanceDeterministicQueueState(): Promise<void> {
   }
 }
 
-async function buildPrintReadyPdf(
+async function verifyAndAssemblePdf(
   uploadedFiles: Array<{ path: string; originalname: string; magicType: 'pdf' | 'jpeg' | 'png' }>,
   mode: PrintMode,
   selectedPages: number[],
@@ -514,113 +361,6 @@ async function buildPrintReadyPdf(
   return { outputPdfPath, verifiedSourcePages };
 }
 
-async function waitForOsSpoolJob(osJobId: string): Promise<void> {
-  const maxWaitMs = 120_000;
-  const start = Date.now();
-  while (Date.now() - start < maxWaitMs) {
-    await new Promise((r) => setTimeout(r, 1000));
-    try {
-      const { stdout } = await execFileAsync('lpstat', ['-o'], { timeout: 2000 });
-      if (!stdout.includes(osJobId)) {
-        return;
-      }
-    } catch {
-      return;
-    }
-  }
-  throw new Error('OS print spooler timed out waiting for printer completion.');
-}
-
-async function processOsSpoolerJob(jobId: string): Promise<void> {
-  const { machine, jobsById, centralWaitingQueue } = getStore();
-  const job = jobsById.get(jobId);
-  if (!job) return;
-
-  startLocalDriverJob(job, machine);
-
-  try {
-    const safePdfPath = ensurePathInsideBase(job.spoolFilePath, SPOOL_DIR);
-    if (machine.osPrinterName && process.platform !== 'win32') {
-      const args = [
-        '-d',
-        machine.osPrinterName,
-        '-n',
-        String(job.copies),
-        '-o',
-        'media=A4',
-        '-o',
-        job.duplex ? 'sides=two-sided-long-edge' : 'sides=one-sided',
-        safePdfPath,
-      ];
-      const { stdout } = await execFileAsync('lp', args, { timeout: 10000 });
-      const match = /request id is (\S+)/i.exec(stdout);
-      job.osSpoolJobId = match ? match[1] : null;
-      if (job.osSpoolJobId) {
-        await waitForOsSpoolJob(job.osSpoolJobId);
-      }
-      job.printedSheets = job.totalPhysicalSheets;
-    } else if (machine.osPrinterName && process.platform === 'win32') {
-      type PdfToPrinterFn = (
-        pdf: string,
-        options?: {
-          printer?: string;
-          copies?: number;
-          paperSize?: string;
-          side?: 'duplex' | 'duplexshort' | 'duplexlong' | 'simplex';
-          silent?: boolean;
-        }
-      ) => Promise<void>;
-
-      const ptpMod = (await import('pdf-to-printer')) as unknown as {
-        print?: PdfToPrinterFn;
-        default?: { print?: PdfToPrinterFn };
-      };
-      const printFn =
-        typeof ptpMod.print === 'function' ? ptpMod.print : ptpMod.default?.print;
-      if (typeof printFn !== 'function') {
-        throw new Error('Windows print helper could not be loaded.');
-      }
-
-      await printFn(safePdfPath, {
-        printer: machine.osPrinterName,
-        copies: job.copies,
-        paperSize: 'A4',
-        side: job.duplex ? 'duplex' : 'simplex',
-        silent: true,
-      });
-      job.printedSheets = job.totalPhysicalSheets;
-    }
-
-    job.status = 'Completed';
-    job.completedAt = Date.now();
-    job.notificationMessage = 'Completed on Wi-Fi Xerox Machine. Please collect your printouts.';
-    machine.completedJobs += 1;
-  } catch (err) {
-    console.error('[Wi-Fi Xerox Spooler Error]', err);
-    job.status = 'Failed';
-    job.completedAt = Date.now();
-    job.errorMessage =
-      'The printer could not complete this job. Please ask the shop counter to check the printer.';
-    job.notificationMessage = 'Print failed on Wi-Fi Xerox Machine.';
-  } finally {
-    machine.activeJobId = null;
-    try {
-      const safePath = ensurePathInsideBase(job.spoolFilePath, SPOOL_DIR);
-      await fs.unlink(safePath);
-    } catch {
-      // ignore
-    }
-    const nextJobId = centralWaitingQueue.shift();
-    if (nextJobId) {
-      const nextJob = jobsById.get(nextJobId);
-      if (nextJob && getEffectiveMachineStatus(machine) === 'Available') {
-        machine.activeJobId = nextJob.id;
-        void processOsSpoolerJob(nextJob.id);
-      }
-    }
-  }
-}
-
 async function cleanupUploadedFiles(paths: string[]): Promise<void> {
   for (const p of paths) {
     try {
@@ -632,56 +372,8 @@ async function cleanupUploadedFiles(paths: string[]): Promise<void> {
   }
 }
 
-function getValidatedProxyBaseUrl(): URL | null {
-  const raw = process.env.SHOP_PRINT_SERVICE_URL?.trim();
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
 export function createPrintApiRouter(): express.Router {
   const router = express.Router();
-
-  router.use(async (req, res, next) => {
-    const proxyBase = getValidatedProxyBaseUrl();
-    if (!proxyBase) {
-      next();
-      return;
-    }
-
-    try {
-      const targetUrl = new URL(req.originalUrl, proxyBase);
-      const headers: Record<string, string> = {};
-      if (typeof req.headers['content-type'] === 'string') {
-        headers['content-type'] = req.headers['content-type'];
-      }
-      const chunks: Buffer[] = [];
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        for await (const chunk of req) {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        }
-      }
-      const upstream = await fetch(targetUrl, {
-        method: req.method,
-        headers,
-        body: chunks.length > 0 ? Buffer.concat(chunks) : undefined,
-      });
-      const text = await upstream.text();
-      res.status(upstream.status);
-      const ct = upstream.headers.get('content-type');
-      if (ct) res.setHeader('content-type', ct);
-      res.send(text);
-    } catch {
-      res.status(502).json({
-        error: 'Configured shop print service is unreachable.',
-      });
-    }
-  });
 
   const storage = multer.diskStorage({
     destination: async (_req, _file, cb) => {
@@ -708,8 +400,7 @@ export function createPrintApiRouter(): express.Router {
 
   router.get('/machines', async (_req, res) => {
     await ensureSpoolDir();
-    await refreshOsPrinters();
-    await advanceDeterministicQueueState();
+    await advanceQueueState();
 
     const { machine, centralWaitingQueue } = getStore();
 
@@ -722,8 +413,7 @@ export function createPrintApiRouter(): express.Router {
 
   router.get('/queue', async (_req, res) => {
     await ensureSpoolDir();
-    await refreshOsPrinters();
-    await advanceDeterministicQueueState();
+    await advanceQueueState();
 
     const { machine, jobsById, centralWaitingQueue } = getStore();
     const recentJobs = Array.from(jobsById.values())
@@ -740,8 +430,7 @@ export function createPrintApiRouter(): express.Router {
 
   router.get('/jobs/:jobId', async (req, res) => {
     await ensureSpoolDir();
-    await refreshOsPrinters();
-    await advanceDeterministicQueueState();
+    await advanceQueueState();
 
     const { machine, jobsById } = getStore();
     const jobId = String(req.params.jobId || '').trim();
@@ -765,7 +454,7 @@ export function createPrintApiRouter(): express.Router {
     ]),
     async (req, res) => {
       await ensureSpoolDir();
-      await advanceDeterministicQueueState();
+      await advanceQueueState();
 
       const { machine, jobsById, jobIdByIdempotencyKey, centralWaitingQueue } = getStore();
       const filesMap = (req.files ?? {}) as Record<string, Express.Multer.File[]>;
@@ -886,7 +575,7 @@ export function createPrintApiRouter(): express.Router {
           selectedPages = parsed.pages;
         }
 
-        const { outputPdfPath, verifiedSourcePages } = await buildPrintReadyPdf(
+        const { outputPdfPath, verifiedSourcePages } = await verifyAndAssemblePdf(
           verifiedSources,
           mode,
           selectedPages,
@@ -906,17 +595,9 @@ export function createPrintApiRouter(): express.Router {
           copies,
         });
 
-        await refreshOsPrinters(true);
         const decision = computeAssignmentDecision();
-
-        if (decision.allOffline) {
-          await cleanupUploadedFiles([outputPdfPath]);
-          res.status(503).json({ error: decision.notificationMessage });
-          return;
-        }
-
         const totalSheets = Math.max(1, pricing.totalPhysicalSheets);
-        const perSheetMs = Math.min(850, Math.max(350, Math.floor(8000 / totalSheets)));
+        const perSheetMs = Math.min(700, Math.max(250, Math.floor(4500 / totalSheets)));
 
         const jobId = `PG-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
         const fileSummary =
@@ -946,7 +627,6 @@ export function createPrintApiRouter(): express.Router {
           printedSheets: 0,
           perSheetMs,
           spoolFilePath: outputPdfPath,
-          osSpoolJobId: null,
           duplex,
           errorMessage: null,
           createdAt: Date.now(),
@@ -959,11 +639,7 @@ export function createPrintApiRouter(): express.Router {
 
         if (decision.machineId && !decision.queued) {
           machine.activeJobId = job.id;
-          if (machine.connectionType === 'os_spooler') {
-            void processOsSpoolerJob(job.id);
-          } else {
-            startLocalDriverJob(job, machine);
-          }
+          startJobProcessing(job, machine);
         } else {
           centralWaitingQueue.push(job.id);
         }

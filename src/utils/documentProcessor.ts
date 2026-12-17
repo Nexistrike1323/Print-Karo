@@ -466,3 +466,77 @@ export async function generateMicroPrintPackage(
     pdfBlob,
   };
 }
+
+/**
+ * Builds a print-ready A4 PDF Blob for Single-Side, Double-Side, or Custom Pages
+ * directly in the browser so the web app can print via AirPrint / Android Wi-Fi / desktop
+ * completely independently of any shop computer.
+ */
+export async function buildStandardPrintPdfBlob(
+  selectedPages: SourcePageRef[]
+): Promise<Blob> {
+  const A4_WIDTH_PT = 595.28;
+  const A4_HEIGHT_PT = 841.89;
+  const outPdf = await PDFDocument.create();
+
+  const pdfCache = new Map<File, PDFDocument>();
+
+  for (const src of selectedPages) {
+    if (src.kind === 'pdf') {
+      let srcDoc = pdfCache.get(src.file);
+      if (!srcDoc) {
+        const bytes = new Uint8Array(await src.file.arrayBuffer());
+        srcDoc = await PDFDocument.load(bytes, { ignoreEncryption: false });
+        pdfCache.set(src.file, srcDoc);
+      }
+      const [copied] = await outPdf.copyPages(srcDoc, [src.localPageNumber - 1]);
+      outPdf.addPage(copied);
+    } else {
+      const bytes = new Uint8Array(await src.file.arrayBuffer());
+      const isPng =
+        bytes.length >= 8 &&
+        bytes[0] === 0x89 &&
+        bytes[1] === 0x50 &&
+        bytes[2] === 0x4e &&
+        bytes[3] === 0x47;
+      const isJpg =
+        bytes.length >= 3 &&
+        bytes[0] === 0xff &&
+        bytes[1] === 0xd8 &&
+        bytes[2] === 0xff;
+
+      let embeddedImg: PDFImage;
+      try {
+        if (isPng) {
+          embeddedImg = await outPdf.embedPng(bytes);
+        } else if (isJpg) {
+          embeddedImg = await outPdf.embedJpg(bytes);
+        } else {
+          const normalized = await normalizeImageToJpegBytes(src.file);
+          embeddedImg = await outPdf.embedJpg(normalized);
+        }
+      } catch {
+        const normalized = await normalizeImageToJpegBytes(src.file);
+        embeddedImg = await outPdf.embedJpg(normalized);
+      }
+
+      const page = outPdf.addPage([A4_WIDTH_PT, A4_HEIGHT_PT]);
+      const margin = 24;
+      const maxW = A4_WIDTH_PT - margin * 2;
+      const maxH = A4_HEIGHT_PT - margin * 2;
+      const scale = Math.min(maxW / embeddedImg.width, maxH / embeddedImg.height);
+      const drawW = embeddedImg.width * scale;
+      const drawH = embeddedImg.height * scale;
+      page.drawImage(embeddedImg, {
+        x: (A4_WIDTH_PT - drawW) / 2,
+        y: (A4_HEIGHT_PT - drawH) / 2,
+        width: drawW,
+        height: drawH,
+      });
+    }
+  }
+
+  const outBytes = await outPdf.save();
+  return new Blob([new Uint8Array(outBytes)], { type: 'application/pdf' });
+}
+

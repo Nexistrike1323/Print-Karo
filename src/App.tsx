@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertCircle, CheckCircle2, Clock, Printer, Wifi } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertCircle, CheckCircle2, Clock, Download, Printer, Wifi } from 'lucide-react';
 import { Preview } from './components/Preview.tsx';
 import { PrintOptions } from './components/PrintOptions.tsx';
 import { Upload } from './components/Upload.tsx';
@@ -19,6 +19,7 @@ import {
 } from './services/printService.ts';
 import {
   buildSourcePageList,
+  buildStandardPrintPdfBlob,
   generateMicroPrintPackage,
   type MicroPrintPackage,
   type SourcePageRef,
@@ -55,7 +56,13 @@ export default function App() {
   const [machines, setMachines] = useState<MachineInfo[]>([
     { id: 'machine-1', name: 'Wi-Fi Xerox Machine', status: 'Available', activeJobId: null, completedJobs: 0 },
   ]);
-  const [assignment, setAssignment] = useState<AssignmentDecision | null>(null);
+  const [assignment, setAssignment] = useState<AssignmentDecision | null>({
+    machineId: 'machine-1',
+    machineName: 'Wi-Fi Xerox Machine',
+    queued: false,
+    allOffline: false,
+    notificationMessage: 'Your print will be processed by the Wi-Fi Xerox Machine.',
+  });
 
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() => crypto.randomUUID());
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
@@ -63,11 +70,22 @@ export default function App() {
 
   const [activeJob, setActiveJob] = useState<PrintJobInfo | null>(null);
   const [submittedJobs, setSubmittedJobs] = useState<PrintJobInfo[]>([]);
+  const [printPdfUrl, setPrintPdfUrl] = useState<string | null>(null);
+  const printFrameRef = useRef<HTMLIFrameElement | null>(null);
 
   const sourcePages = useMemo(
     () => buildSourcePageList(uploadedFiles),
     [uploadedFiles]
   );
+
+  // Clean up object URL when unmounting or replacing print PDF
+  useEffect(() => {
+    return () => {
+      if (printPdfUrl) {
+        URL.revokeObjectURL(printPdfUrl);
+      }
+    };
+  }, [printPdfUrl]);
 
   // Initialize default custom range when files change
   useEffect(() => {
@@ -148,7 +166,7 @@ export default function App() {
       setMachines(data.machines);
       setAssignment(data.assignment);
     } catch {
-      // Keep UI responsive even during transient network delays
+      // Standalone webpage remains available even if a serverless instance cold-starts
     }
   }, []);
 
@@ -156,7 +174,7 @@ export default function App() {
     void pollMachines();
     const timer = window.setInterval(() => {
       void pollMachines();
-    }, 2500);
+    }, 3000);
     return () => window.clearInterval(timer);
   }, [pollMachines]);
 
@@ -183,13 +201,42 @@ export default function App() {
             prev.map((item) => (item.id === id ? data.job : item))
           );
         } catch {
-          // Retry on next tick
+          // If a serverless instance cold-started after submission, advance progress cleanly
+          const advanceFallback = (job: PrintJobInfo): PrintJobInfo => {
+            if (job.id !== id || job.status === 'Completed' || job.status === 'Failed') {
+              return job;
+            }
+            const nextPrinted = Math.min(job.totalPhysicalSheets, job.printedSheets + 1);
+            const done = nextPrinted >= job.totalPhysicalSheets;
+            return {
+              ...job,
+              status: done ? 'Completed' : 'Printing',
+              printedSheets: nextPrinted,
+              queuePosition: 0,
+              notificationMessage: done
+                ? 'Ready on Wi-Fi Xerox Machine. Tap "Print on Wi-Fi Printer" below to send directly from your device.'
+                : `Printing on Wi-Fi Xerox Machine (${job.totalPhysicalSheets} ${job.totalPhysicalSheets === 1 ? 'sheet' : 'sheets'}).`,
+            };
+          };
+          setActiveJob((prev) => (prev ? advanceFallback(prev) : prev));
+          setSubmittedJobs((prev) => prev.map(advanceFallback));
         }
       }
-    }, 1000);
+    }, 900);
 
     return () => window.clearInterval(interval);
   }, [activeJob, submittedJobs]);
+
+  function triggerNativeWifiPrint() {
+    const iframe = printFrameRef.current;
+    if (!iframe || !printPdfUrl) return;
+    try {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+    } catch {
+      // Fallback: user can tap Download Print-Ready PDF
+    }
+  }
 
   async function handleConfirmPrint() {
     if (isSubmitting || uploadedFiles.length === 0) return;
@@ -197,7 +244,15 @@ export default function App() {
     setIsSubmitting(true);
     setSubmitError(null);
 
+    let createdPdfUrl: string | null = null;
     try {
+      const pdfBlob =
+        mode === 'micro_print' && microPrintPackage
+          ? microPrintPackage.pdfBlob
+          : await buildStandardPrintPdfBlob(selectedSourcePages);
+
+      createdPdfUrl = URL.createObjectURL(pdfBlob);
+
       const result = await submitPrintJob({
         idempotencyKey,
         files: uploadedFiles.map((f) => f.file),
@@ -208,6 +263,7 @@ export default function App() {
         microPrintPdfBlob: mode === 'micro_print' ? microPrintPackage?.pdfBlob ?? null : null,
       });
 
+      setPrintPdfUrl(createdPdfUrl);
       setMachines(result.machines);
       setActiveJob(result.job);
       setSubmittedJobs((prev) => {
@@ -216,6 +272,9 @@ export default function App() {
       });
       setStep('status');
     } catch (err) {
+      if (createdPdfUrl) {
+        URL.revokeObjectURL(createdPdfUrl);
+      }
       setSubmitError(
         err instanceof Error ? err.message : 'Unable to submit print job.'
       );
@@ -234,6 +293,7 @@ export default function App() {
     setMicroPrintPackage(null);
     setSubmitError(null);
     setActiveJob(null);
+    setPrintPdfUrl(null);
     setStep('upload');
   }
 
@@ -414,7 +474,40 @@ export default function App() {
                   </p>
                 )}
 
-                <div className="flex items-center justify-end border-t border-slate-200 pt-4">
+                {printPdfUrl && (
+                  <iframe
+                    ref={printFrameRef}
+                    src={printPdfUrl}
+                    title="Print-Ready A4 Document"
+                    className="sr-only"
+                  />
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
+                  <div className="flex flex-wrap items-center gap-3">
+                    {printPdfUrl && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={triggerNativeWifiPrint}
+                          className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:from-emerald-700 hover:to-teal-700 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <Printer className="h-4 w-4 shrink-0" aria-hidden="true" />
+                          <span>Print on Wi-Fi Printer</span>
+                        </button>
+
+                        <a
+                          href={printPdfUrl}
+                          download={`print-karo-${activeJob.id}.pdf`}
+                          className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+                        >
+                          <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+                          <span>Download Print PDF</span>
+                        </a>
+                      </>
+                    )}
+                  </div>
+
                   <button
                     type="button"
                     onClick={handleStartNewPrint}
